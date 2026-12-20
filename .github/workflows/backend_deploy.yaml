@@ -1,73 +1,85 @@
-name: Verify default temp mail deployment settings (read-only)
+name: Attach and verify requested Pages custom domain
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  audit:
+  verify-domain:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Verify repository deployment settings and public endpoint without writes
+      - name: Verify and attach only email.infra.xin if missing
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          BACKEND_TOML: ${{ secrets.BACKEND_TOML }}
-          PAGE_TOML: ${{ secrets.PAGE_TOML }}
         shell: bash
         run: |
           python3 - <<'PY'
-          import json,os,re,tomllib
+          import json,os,re,time
           from urllib.error import HTTPError
           from urllib.request import HTTPRedirectHandler,Request,build_opener
-          def require(ok,label):
+          hostname='email.infra.xin'
+          acct=os.environ['CLOUDFLARE_ACCOUNT_ID']
+          token=os.environ['CLOUDFLARE_API_TOKEN']
+          def need(ok,label):
               if not ok:
-                  print(label+'_FAILED',flush=True)
+                  print(label,flush=True)
                   raise SystemExit(1)
-              print(label+'_OK',flush=True)
-          nw,np='qinye6-temp-mail-backend','qinye6-temp-mail'
-          try:
-              w=tomllib.loads(os.environ['BACKEND_TOML'])
-              p=tomllib.loads(os.environ['PAGE_TOML'])
-          except Exception:
-              require(False,'TOML_PARSE')
-          require(w.get('name')==nw and w.get('keep_vars') is True and w.get('workers_dev') is False and w.get('preview_urls') is False and not any(k in w for k in ('route','routes','triggers','env','vars')), 'DEFAULT_WORKER_SAFE')
-          sv=p.get('services',[])
-          require(p.get('name')==np and p.get('pages_build_output_dir')=='../frontend/dist' and len(sv)==1 and sv[0].get('binding')=='BACKEND' and sv[0].get('service')==nw and sv[0].get('environment')=='production','DEFAULT_PAGES_TARGET')
-          account=os.environ['CLOUDFLARE_ACCOUNT_ID']
-          require(re.fullmatch(r'[0-9a-fA-F]{32}',account) is not None,'ACCOUNT_ID_FORMAT')
-          db=[x for x in w.get('d1_databases',[]) if x.get('binding')=='DB' and x.get('database_name')=='email']
-          require(len(db)==1 and re.fullmatch(r'[0-9a-fA-F-]{36}',db[0].get('database_id','')) is not None,'DEFAULT_DB_RECEIVER')
-          dbid=db[0]['database_id']
+          need(bool(token) and re.fullmatch(r'[0-9a-fA-F]{32}',acct) is not None,'DEPLOY_CREDENTIALS_UNAVAILABLE')
           class NoRedirect(HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs): return None
           op=build_opener(NoRedirect())
-          def fetch(url,auth=False):
-              headers={'User-Agent':'qinye6-default-deploy-audit'}
-              if auth: headers['Authorization']='Bearer '+os.environ['CLOUDFLARE_API_TOKEN']
+          project='https://api.cloudflare.com/client/v4/accounts/'+acct+'/pages/projects/qinye6-temp-mail'
+          def req(url,auth=False,data=None):
+              headers={'User-Agent':'qinye6-domain-verification'}
+              if auth: headers['Authorization']='Bearer '+token
+              if data is not None: headers['Content-Type']='application/json'
               try:
-                  with op.open(Request(url,headers=headers),timeout=12) as r:
+                  with op.open(Request(url,headers=headers,data=json.dumps(data).encode('ascii') if data is not None else None),timeout=10) as r:
                       return r.status,r.headers.get('Content-Type',''),r.read(1048576)
               except HTTPError as e: return e.code,'',b''
               except Exception: return -1,'',b''
-          def get(path):
-              status,_,body=fetch('https://api.cloudflare.com/client/v4/accounts/'+account+path,True)
-              try: return status,json.loads(body).get('result')
-              except Exception: return status,None
-          s,b=get('/d1/database/'+dbid)
-          require(s==200 and isinstance(b,dict) and b.get('name')=='email','CLOUDFLARE_EXISTING_EMAIL_DB')
-          s,a=get('/workers/scripts/'+nw+'/settings')
-          bindings=a.get('bindings',[]) if isinstance(a,dict) else []
-          require(s==200 and any(x.get('name')=='DB' and x.get('id')==dbid for x in bindings),'LIVE_WORKER_DB_BINDING')
-          require(any(x.get('name')=='JWT_SECRET' and x.get('type')=='secret_text' for x in bindings),'LIVE_ENCRYPTED_JWT')
-          s,m=get('/pages/projects/'+np)
-          host=m.get('subdomain','') if isinstance(m,dict) else ''
-          require(s==200 and m.get('production_branch')=='production' and host=='qinye6-temp-mail.pages.dev','LIVE_PAGES_PRODUCTION')
-          root='https://'+host
-          s,t,_=fetch(root+'/')
-          require(s==200 and 'text/html' in t,'PAGES_HOME_HTTP')
-          s,t,body=fetch(root+'/open_api/settings')
-          try: good=isinstance(json.loads(body),dict)
-          except Exception: good=False
-          require(s==200 and 'application/json' in t and good,'PAGES_TO_WORKER_HTTP')
+          def api(url,data=None):
+              code,_,body=req(url,True,data)
+              try:
+                  obj=json.loads(body)
+                  return code,obj.get('result') if obj.get('success') is True else None
+              except Exception: return code,None
+          def status(x):
+              value=x.get('status','') if isinstance(x,dict) else ''
+              return value if value in ('initializing','pending','active','deactivated','blocked','error') else 'unavailable'
+          pc,p=api(project)
+          need(pc==200 and isinstance(p,dict) and p.get('name')=='qinye6-temp-mail' and p.get('subdomain')=='qinye6-temp-mail.pages.dev','INTENDED_PAGES_PROJECT_NOT_VERIFIED')
+          code,domain=api(project+'/domains/'+hostname)
+          if code==404:
+              lc,ds=api(project+'/domains')
+              need(lc==200 and isinstance(ds,list) and not any(x.get('name')==hostname for x in ds if isinstance(x,dict)),'DOMAIN_ABSENCE_NOT_VERIFIED')
+              cc,created=api(project+'/domains',{'name':hostname})
+              need(cc in (200,201,202) and isinstance(created,dict) and created.get('name')==hostname,'DOMAIN_ATTACH_NOT_CONFIRMED')
+              print('PAGES_DOMAIN_ASSOCIATED',flush=True)
+          else:
+              need(code==200 and isinstance(domain,dict) and domain.get('name')==hostname,'DOMAIN_STATE_NOT_VERIFIED')
+              print('PAGES_DOMAIN_ALREADY_ASSOCIATED',flush=True)
+          bc,_,bb=req('https://email-api.infra.xin/health_check')
+          print('BACKEND_HTTPS_HEALTH_'+('OK' if bc==200 and bb.strip()==b'OK' else 'NOT_CONFIRMED'),flush=True)
+          for i in range(7):
+              dc,d=api(project+'/domains/'+hostname)
+              if dc==200 and isinstance(d,dict):
+                  st=status(d)
+                  if st in ('blocked','error','deactivated'):
+                      print('PAGES_FINAL_STATUS_'+st.upper(),flush=True)
+                      break
+                  if st=='active':
+                      hc,ht,_=req('https://'+hostname+'/')
+                      sc,styp,sb=req('https://'+hostname+'/open_api/settings')
+                      try: settings=isinstance(json.loads(sb),dict)
+                      except Exception: settings=False
+                      if hc==200 and 'text/html' in ht and sc==200 and 'application/json' in styp and settings:
+                          print('PAGES_DOMAIN_ACTIVE_HOME_AND_SAME_ORIGIN_API_HTTPS_OK',flush=True)
+                          break
+              if i==6:
+                  print('PAGES_LAST_STATUS_'+status(d).upper(),flush=True)
+                  print('PAGES_HTTPS_NOT_YET_CONFIRMED',flush=True)
+              else:
+                  time.sleep(8)
           PY
