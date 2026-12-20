@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          trap 'rm -f worker/wrangler.toml pages/wrangler.toml' EXIT
+          trap 'rm -f worker/wrangler.toml pages/wrangler.toml worker/.dot-worker-secrets.json' EXIT
           python3 - <<'PY'
           import json, os, re, subprocess, sys, time, tomllib
           from pathlib import Path
@@ -64,28 +64,39 @@ jobs:
               fail('ACCOUNT_OR_TOKEN_MISSING')
           try:
               worker = tomllib.loads(env['BACKEND_TOML'])
-              pages = tomllib.loads(env['PAGE_TOML'])
           except (tomllib.TOMLDecodeError, UnicodeError):
-              fail('TOML_INVALID')
+              fail('SOURCE_TOML_INVALID')
           blocked = []
-          wn, pn = worker.get('name', ''), pages.get('name', '')
-          if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,62}', wn): blocked.append('WORKER_NAME_INVALID')
-          if pn != 'email-frontend-bk1': blocked.append('PAGES_PROJECT_NAME_DIFFERS')
+          wn, pn = 'qinye6-temp-mail-backend', 'qinye6-temp-mail'
           if worker.get('account_id', account) != account: blocked.append('TOML_ACCOUNT_DIFFERS')
-          if worker.get('route') or worker.get('routes') or worker.get('triggers', {}).get('crons'):
-              blocked.append('CUSTOM_ROUTE_OR_CRON_PRESENT')
-          services = [s for s in pages.get('services', []) if s.get('binding') == 'BACKEND']
-          if len(services) != 1 or services[0].get('service') != wn or services[0].get('environment','production') != 'production':
-              blocked.append('PAGES_BACKEND_BINDING_DIFFERS')
-          if pages.get('pages_build_output_dir') != '../frontend/dist': blocked.append('PAGES_OUTPUT_PATH_DIFFERS')
           v = worker.get('vars', {})
-          jwt = v.get('JWT_SECRET', '')
-          if not isinstance(jwt, str) or len(jwt) < 24 or len(set(jwt)) < 10: blocked.append('JWT_NOT_SAFE_FOR_NEW_WORKER')
-          if str(v.get('DISABLE_ADMIN_PASSWORD_CHECK', False)).lower() in ('true','1'):
-              blocked.append('ADMIN_AUTH_DISABLED')
-          d1 = [d for d in worker.get('d1_databases', []) if d.get('binding') == 'DB']
+          def listval(x):
+              if isinstance(x,str):
+                  try: x=json.loads(x)
+                  except ValueError: return []
+              return x if isinstance(x,list) and all(isinstance(a,str) for a in x) else []
+          domains=[s.strip().lower() for s in listval(v.get('DOMAINS')) if s.strip()]
+          allowed_domain = r'(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+          if not domains or any(not re.fullmatch(allowed_domain,d) for d in domains): blocked.append('MAIL_DOMAINS_NEED_CONFIRMATION')
+          defaults=[d for d in listval(v.get('DEFAULT_DOMAINS')) if d in domains] or domains
+          jwt = v.get('JWT_SECRET','')
+          if not isinstance(jwt,str) or len(jwt)<24 or len(set(jwt))<10: blocked.append('JWT_NOT_SAFE_FOR_NEW_WORKER')
+          secrets_payload={'JWT_SECRET':jwt}
+          for key in ('PASSWORDS','ADMIN_PASSWORDS'):
+              old=v.get(key,[])
+              values=listval(old)
+              if old and not values and old not in ('[]',): blocked.append('LEGACY_PASSWORD_CONFIG_INVALID')
+              if any(len(p)<8 or p.lower() in ('changeme','password','password123','12345678','admin123') for p in values):
+                  blocked.append('LEGACY_PASSWORD_REPLACEMENT_REQUIRED')
+              if values: secrets_payload[key]=json.dumps(values,ensure_ascii=False)
+          d1 = [d for d in worker.get('d1_databases',[]) if d.get('binding')=='DB']
           dbid = d1[0].get('database_id','') if len(d1)==1 else ''
           if not re.fullmatch(r'[0-9a-fA-F-]{36}', dbid): blocked.append('D1_BINDING_INVALID')
+          mailvars = {'DOMAINS':domains,'DEFAULT_DOMAINS':defaults,'DOT_MAIL_DEPLOYMENT':'qinye6/cloudflare_temp_email'}
+          for key in ('DEFAULT_LANG','PREFIX','ADMIN_USER_ROLE','USER_DEFAULT_ROLE','ENABLE_USER_CREATE_EMAIL','ENABLE_USER_DELETE_EMAIL','DISABLE_ANONYMOUS_USER_CREATE_EMAIL','DISABLE_USER_SYSTEM','ENABLE_ADDRESS_PASSWORD','ADDRESS_PASSWORD_LOGIN_ONLY','ENABLE_MAIL_GZIP','ENABLE_RAW_MAIL_CHUNKS'):
+              value=v.get(key)
+              if isinstance(value,(bool,str)): mailvars[key]=value
+          if 'PASSWORDS' not in secrets_payload: mailvars['DISABLE_ANONYMOUS_USER_CREATE_EMAIL']=True
           prefix = '/accounts/' + account
           def request(url, authenticated=False):
               headers = {'User-Agent':'qinye6-temp-mail-deployment-check'}
@@ -106,11 +117,20 @@ jobs:
               dc, d = api(prefix + '/d1/database/' + quote(dbid,safe=''))
               if dc == 200 and isinstance(d,dict) and d.get('name') == 'email': print('EXISTING_EMAIL_D1_MATCHES', flush=True)
               else: blocked.append('D1_IS_NOT_VERIFIED_EMAIL_DB')
-          if not blocked:
-              wc,_ = api(prefix + '/workers/scripts/' + quote(wn,safe='') + '/settings')
-              pc,_ = api(prefix + '/pages/projects/' + quote(pn,safe=''))
-              if wc != 404: blocked.append('WORKER_RESOURCE_EXISTS_OR_NOT_VERIFIABLE')
-              if pc != 404: blocked.append('PAGES_RESOURCE_EXISTS_OR_NOT_VERIFIABLE')
+          wc,wmeta=api(prefix+'/workers/scripts/'+quote(wn,safe='')+'/settings')
+          pc,pmeta=api(prefix+'/pages/projects/'+quote(pn,safe=''))
+          if wc==200 and isinstance(wmeta,dict):
+              bindings=wmeta.get('bindings') or []
+              marker=any(v.get('name')=='DOT_MAIL_DEPLOYMENT' and v.get('text')=='qinye6/cloudflare_temp_email' for v in bindings)
+              same_db=any(v.get('name')=='DB' and v.get('id')==dbid for v in bindings)
+              if not (marker and same_db): blocked.append('EXISTING_WORKER_NOT_CONFIRMED_AS_OURS')
+          elif wc!=404: blocked.append('WORKER_TARGET_NOT_VERIFIABLE')
+          if pc==200 and isinstance(pmeta,dict):
+              production=(pmeta.get('deployment_configs') or {}).get('production') or {}
+              backend=(production.get('services') or {}).get('BACKEND') or {}
+              if pmeta.get('production_branch')!='production' or backend.get('service')!=wn:
+                  blocked.append('EXISTING_PAGES_NOT_CONFIRMED_AS_OURS')
+          elif pc!=404: blocked.append('PAGES_TARGET_NOT_VERIFIABLE')
           if blocked:
               for label in blocked: print(label, flush=True)
               fail('PRODUCTION_NOT_STARTED')
@@ -128,10 +148,16 @@ jobs:
                       fail(stage+'_NAME_CONFLICT')
                   fail(stage+'_FAILED')
               print(stage+'_OK',flush=True)
-          Path('worker/wrangler.toml').write_text(env['BACKEND_TOML'],encoding='utf-8')
-          Path('pages/wrangler.toml').write_text(env['PAGE_TOML'],encoding='utf-8')
-          run('WORKER_DEPLOY','worker',['deploy','--minify'])
-          run('PAGES_CREATE','pages',['pages','project','create',pn,'--production-branch','production'])
+          q=lambda x: json.dumps(x,ensure_ascii=False)
+          worker_out=['name = '+q(wn),'main = "src/worker.ts"','compatibility_date = "2025-04-01"','compatibility_flags = ["nodejs_compat"]','workers_dev = false','preview_urls = false','keep_vars = true','[vars]']
+          worker_out.extend(k+' = '+q(value) for k,value in mailvars.items())
+          worker_out.extend(['[[d1_databases]]','binding = "DB"','database_name = "email"','database_id = '+q(dbid)])
+          pages_out=['name = '+q(pn),'pages_build_output_dir = "../frontend/dist"','compatibility_date = "2024-05-13"','[[services]]','binding = "BACKEND"','service = '+q(wn),'environment = "production"']
+          Path('worker/wrangler.toml').write_text('\n'.join(worker_out)+'\n',encoding='utf-8')
+          Path('pages/wrangler.toml').write_text('\n'.join(pages_out)+'\n',encoding='utf-8')
+          Path('worker/.dot-worker-secrets.json').write_text(json.dumps(secrets_payload,ensure_ascii=False),encoding='utf-8')
+          run('WORKER_DEPLOY','worker',['deploy','--minify','--secrets-file','.dot-worker-secrets.json'])
+          if pc==404: run('PAGES_CREATE','pages',['pages','project','create',pn,'--production-branch','production'])
           run('PAGES_DEPLOY','pages',['pages','deploy','--branch','production'])
           status, project = api(prefix + '/pages/projects/' + quote(pn,safe=''))
           host = project.get('subdomain','') if status==200 and isinstance(project,dict) else ''
