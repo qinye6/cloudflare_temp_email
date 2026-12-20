@@ -1,119 +1,152 @@
-name: Diagnose Cloudflare Backend (read-only)
+name: Restore Cloudflare Temp Mail with preflight
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Re-create the Worker and Pages only after every preflight gate passes
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
-  diagnose:
+  restore:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - if: inputs.publish
+        uses: actions/setup-node@v6
         with:
           node-version: 24
-      - uses: pnpm/action-setup@v5
+      - if: inputs.publish
+        uses: pnpm/action-setup@v5
         with:
           version: 10
           run_install: false
-      - name: Install dependencies (no secrets)
-        working-directory: worker
+      - if: inputs.publish
+        name: Build frontend and install dependencies without secrets
         shell: bash
         run: |
-          if pnpm install --no-frozen-lockfile >/dev/null 2>&1; then
-            echo DEPENDENCIES_OK
-          else
-            echo DEPENDENCIES_FAILED
-            exit 1
-          fi
-      - name: Validate config and Cloudflare access without deployment
-        working-directory: worker
-        shell: bash
+          set -euo pipefail
+          for d in worker pages frontend; do
+            if ! (cd "$d" && pnpm install --no-frozen-lockfile) >/dev/null 2>&1; then echo DEPENDENCY_ERROR; exit 1; fi
+          done
+          if ! (cd frontend && pnpm build:pages) >/dev/null 2>&1; then echo FRONTEND_BUILD_ERROR; exit 1; fi
+      - name: Verify Cloudflare access, configuration and existing D1
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           BACKEND_TOML: ${{ secrets.BACKEND_TOML }}
+          PAGE_TOML: ${{ secrets.PAGE_TOML }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
         run: |
           set -euo pipefail
           umask 077
-          diag="$(mktemp -d)"
-          trap 'rm -rf -- "$diag"; rm -f -- wrangler.toml' EXIT
-          if [ -z "$BACKEND_TOML" ]; then echo CONFIG_MISSING; exit 1; fi
-          printf '%s\n' "$BACKEND_TOML" > wrangler.toml
-          if python3 - 2>/dev/null <<'PY'
-          import json, os, re, tomllib
+          trap 'rm -f worker/wrangler.toml pages/wrangler.toml' EXIT
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, time, tomllib
+          from pathlib import Path
           from urllib.error import HTTPError
           from urllib.parse import quote
           from urllib.request import HTTPRedirectHandler, Request, build_opener
-          try:
-              with open('wrangler.toml', 'rb') as f:
-                  config = tomllib.load(f)
-          except (tomllib.TOMLDecodeError, UnicodeError):
-              print('CONFIG_TOML_INVALID')
+          def fail(label):
+              print(label, flush=True)
               raise SystemExit(1)
-          print('CONFIG_TOML_OK')
-          name = config.get('name')
-          dbs = config.get('d1_databases', [])
-          db = next((d.get('database_id') for d in dbs if isinstance(d, dict) and d.get('binding') == 'DB'), None) if isinstance(dbs, list) else None
-          account = os.environ['CLOUDFLARE_ACCOUNT_ID']
-          token = os.environ['CLOUDFLARE_API_TOKEN']
-          if not re.fullmatch(r'[0-9a-fA-F]{32}', account):
-              print('ACCOUNT_ID_FORMAT_INVALID')
-              raise SystemExit(1)
-          if not token:
-              print('TOKEN_MISSING')
-              raise SystemExit(1)
-          if config.get('account_id') and config.get('account_id') != account:
-              print('CONFIG_ACCOUNT_MISMATCH')
-          print('WORKER_NAME_CONFIGURED' if isinstance(name, str) and name else 'WORKER_NAME_MISSING')
-          print('D1_DB_BINDING_CONFIGURED' if isinstance(db, str) and db else 'D1_DB_BINDING_MISSING')
           class NoRedirect(HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
-                  return None
+              def redirect_request(self, *args, **kwargs): return None
           opener = build_opener(NoRedirect())
-          def get(path):
-              request = Request('https://api.cloudflare.com/client/v4' + path, headers={'Authorization': 'Bearer ' + token}, method='GET')
-              try:
-                  with opener.open(request, timeout=12) as r:
-                      return r.status, json.load(r)
-              except HTTPError as e:
-                  return e.code, {}
-              except Exception:
-                  return None, {}
-          statuses = {200:'OK', 400:'INVALID_REQUEST', 401:'UNAUTHENTICATED', 403:'FORBIDDEN', 404:'NOT_FOUND', 429:'RATE_LIMITED', None:'NETWORK_OR_NON_JSON'}
-          token_codes = ['/accounts/' + account + '/tokens/verify', '/user/tokens/verify']
-          if not token.startswith('cfat_'):
-              token_codes.reverse()
-          active = False
-          for path in token_codes:
-              status, body = get(path)
-              result = body.get('result')
-              if status == 200 and body.get('success') is True and isinstance(result, dict) and result.get('status') == 'active':
-                  active = True
-                  break
-          print('TOKEN_ACTIVE' if active else 'TOKEN_NOT_VERIFIED')
+          env = os.environ
+          account = env['CLOUDFLARE_ACCOUNT_ID']
+          if not re.fullmatch(r'[a-fA-F0-9]{32}', account) or not env['CLOUDFLARE_API_TOKEN']:
+              fail('ACCOUNT_OR_TOKEN_MISSING')
+          try:
+              worker = tomllib.loads(env['BACKEND_TOML'])
+              pages = tomllib.loads(env['PAGE_TOML'])
+          except (tomllib.TOMLDecodeError, UnicodeError):
+              fail('TOML_INVALID')
+          blocked = []
+          wn, pn = worker.get('name', ''), pages.get('name', '')
+          if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,62}', wn): blocked.append('WORKER_NAME_INVALID')
+          if pn != 'email-frontend-bk1': blocked.append('PAGES_PROJECT_NAME_DIFFERS')
+          if worker.get('account_id', account) != account: blocked.append('TOML_ACCOUNT_DIFFERS')
+          if worker.get('route') or worker.get('routes') or worker.get('triggers', {}).get('crons'):
+              blocked.append('CUSTOM_ROUTE_OR_CRON_PRESENT')
+          services = [s for s in pages.get('services', []) if s.get('binding') == 'BACKEND']
+          if len(services) != 1 or services[0].get('service') != wn or services[0].get('environment','production') != 'production':
+              blocked.append('PAGES_BACKEND_BINDING_DIFFERS')
+          if pages.get('pages_build_output_dir') != '../frontend/dist': blocked.append('PAGES_OUTPUT_PATH_DIFFERS')
+          v = worker.get('vars', {})
+          jwt = v.get('JWT_SECRET', '')
+          if not isinstance(jwt, str) or len(jwt) < 24 or len(set(jwt)) < 10: blocked.append('JWT_NOT_SAFE_FOR_NEW_WORKER')
+          if str(v.get('DISABLE_ADMIN_PASSWORD_CHECK', False)).lower() in ('true','1'):
+              blocked.append('ADMIN_AUTH_DISABLED')
+          d1 = [d for d in worker.get('d1_databases', []) if d.get('binding') == 'DB']
+          dbid = d1[0].get('database_id','') if len(d1)==1 else ''
+          if not re.fullmatch(r'[0-9a-fA-F-]{36}', dbid): blocked.append('D1_BINDING_INVALID')
           prefix = '/accounts/' + account
-          if isinstance(name, str) and name:
-              code, data = get(prefix + '/workers/scripts/' + quote(name, safe='') + '/settings')
-              print('WORKER_READ_' + statuses.get(code, 'OTHER_HTTP_ERROR'))
-          if isinstance(db, str) and db:
-              code, data = get(prefix + '/d1/database/' + quote(db, safe=''))
-              print('D1_READ_' + statuses.get(code, 'OTHER_HTTP_ERROR'))
+          def request(url, authenticated=False):
+              headers = {'User-Agent':'qinye6-temp-mail-deployment-check'}
+              if authenticated: headers['Authorization'] = 'Bearer ' + env['CLOUDFLARE_API_TOKEN']
+              try:
+                  with opener.open(Request(url, headers=headers), timeout=10) as response:
+                      return response.status, response.headers.get('Content-Type',''), response.read(1048576)
+              except HTTPError as error: return error.code, '', b''
+              except Exception: return -1, '', b''
+          def api(path):
+              code, _, body = request('https://api.cloudflare.com/client/v4' + path, True)
+              try: return code, json.loads(body).get('result')
+              except Exception: return code, None
+          tc, t = api(prefix + '/tokens/verify')
+          if tc != 200 or not isinstance(t,dict) or t.get('status') != 'active': fail('TOKEN_NOT_ACTIVE')
+          print('ACCOUNT_TOKEN_ACTIVE', flush=True)
+          if dbid:
+              dc, d = api(prefix + '/d1/database/' + quote(dbid,safe=''))
+              if dc == 200 and isinstance(d,dict) and d.get('name') == 'email': print('EXISTING_EMAIL_D1_MATCHES', flush=True)
+              else: blocked.append('D1_IS_NOT_VERIFIED_EMAIL_DB')
+          if not blocked:
+              wc,_ = api(prefix + '/workers/scripts/' + quote(wn,safe='') + '/settings')
+              pc,_ = api(prefix + '/pages/projects/' + quote(pn,safe=''))
+              if wc != 404: blocked.append('WORKER_RESOURCE_EXISTS_OR_NOT_VERIFIABLE')
+              if pc != 404: blocked.append('PAGES_RESOURCE_EXISTS_OR_NOT_VERIFIABLE')
+          if blocked:
+              for label in blocked: print(label, flush=True)
+              fail('PRODUCTION_NOT_STARTED')
+          print('PREFLIGHT_PASSED_NO_CUSTOM_ROUTES_NO_CRONS', flush=True)
+          if env.get('PUBLISH') != 'true': raise SystemExit(0)
+          def run(stage,directory,args):
+              try:
+                  p = subprocess.run(['pnpm','exec','wrangler',*args],cwd=directory,capture_output=True,timeout=180,check=False)
+              except Exception: fail(stage+'_EXECUTION_ERROR')
+              if p.returncode:
+                  text = (p.stderr + p.stdout).lower()
+                  if any(x in text for x in (b'authentication error',b'not authorized',b'insufficient permission',b'code: 10000')):
+                      fail(stage+'_AUTH_OR_PERMISSION_ERROR')
+                  if any(x in text for x in (b'already exists',b'already in use',b'already taken')):
+                      fail(stage+'_NAME_CONFLICT')
+                  fail(stage+'_FAILED')
+              print(stage+'_OK',flush=True)
+          Path('worker/wrangler.toml').write_text(env['BACKEND_TOML'],encoding='utf-8')
+          Path('pages/wrangler.toml').write_text(env['PAGE_TOML'],encoding='utf-8')
+          run('WORKER_DEPLOY','worker',['deploy','--minify'])
+          run('PAGES_CREATE','pages',['pages','project','create',pn,'--production-branch','production'])
+          run('PAGES_DEPLOY','pages',['pages','deploy','--branch','production'])
+          status, project = api(prefix + '/pages/projects/' + quote(pn,safe=''))
+          host = project.get('subdomain','') if status==200 and isinstance(project,dict) else ''
+          if not re.fullmatch(r'[a-z0-9-]+\.pages\.dev',host): fail('PAGES_PUBLIC_URL_NOT_VERIFIED')
+          base='https://'+host
+          print('PAGES_PUBLIC_URL='+base,flush=True)
+          for retry in range(5):
+              hc, ht, _ = request(base+'/')
+              sc, st, sb = request(base+'/open_api/settings')
+              if hc==200 and 'text/html' in ht and sc==200 and 'application/json' in st:
+                  try:
+                      if isinstance(json.loads(sb),dict):
+                          print('PAGES_AND_WORKER_SETTINGS_HTTP_OK',flush=True)
+                          break
+                  except Exception: pass
+              if retry < 4: time.sleep(4)
+          else: print('DEPLOYED_BUT_HTTP_SMOKE_TEST_NOT_CONFIRMED',flush=True)
           PY
-          then
-            echo CONFIG_ACCESS_CHECK_FINISHED
-          else
-            echo CONFIG_ACCESS_CHECK_FAILED
-          fi
-          unset BACKEND_TOML CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
-          if pnpm exec wrangler deploy --dry-run --minify --outdir "$diag/build" >"$diag/wrangler.log" 2>&1; then
-            echo WRANGLER_DRY_RUN_OK
-          else
-            if grep -Eiq 'TOML|Parsing.+configuration' "$diag/wrangler.log"; then echo WRANGLER_CONFIG_ERROR
-            elif grep -Eiq 'module.+not found|could not resolve|no matching export|entry.point' "$diag/wrangler.log"; then echo WRANGLER_BUILD_ERROR
-            elif grep -Eiq 'authentication|authorize|api token|login' "$diag/wrangler.log"; then echo WRANGLER_DRY_RUN_NEEDS_AUTH
-            else echo WRANGLER_DRY_RUN_OTHER_FAILURE; fi
-            exit 1
-          fi
