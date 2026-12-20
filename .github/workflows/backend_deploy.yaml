@@ -1,83 +1,119 @@
-name: Deploy Backend
-
+name: Diagnose Cloudflare Backend (read-only)
 on:
-  workflow_run:
-    workflows: [Upstream Sync]
-    types: [completed]
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
-  deploy:
+  diagnose:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 7
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-
       - uses: pnpm/action-setup@v5
-        name: Install pnpm
-        id: pnpm-install
         with:
           version: 10
           run_install: false
-
-      - name: Deploy Backend for ${{ github.ref_name }}
+      - name: Install dependencies (no secrets)
+        working-directory: worker
+        shell: bash
         run: |
-          export use_worker_assets=${{ secrets.USE_WORKER_ASSETS }}
-          export use_worker_assets_with_telegram=${{ secrets.USE_WORKER_ASSETS_WITH_TELEGRAM }}
-          
-          if [ -n "$use_worker_assets" ]; then
-            cd frontend/
-            pnpm install --no-frozen-lockfile
-            if [ -n "$use_worker_assets_with_telegram" ]; then
-              echo "Building with telegram pages"
-              pnpm build:telegram:pages
-            else
-              echo "Building with normal pages"
-              pnpm build:pages
-            fi
-            cd ..
-          fi
-
-          export debug_mode=${{ secrets.DEBUG_MODE }}
-          export use_mail_wasm_parser=${{ secrets.BACKEND_USE_MAIL_WASM_PARSER }}
-          
-          cd worker/
-          # ✅ 修复核心：使用环境变量写入，避免 Shell 解析特殊字符
-          printf '%s\n' "$WRANGLER_TOML_CONTENT" > wrangler.toml
-          
-          pnpm install --no-frozen-lockfile
-
-          if [ -n "$use_mail_wasm_parser" ]; then
-            echo "Using mail-parser-wasm-worker"
-            pnpm add mail-parser-wasm-worker@0.2.3
-            git apply ../.github/config/mail-parser-wasm-worker.patch
-            echo "Applied mail-parser-wasm-worker patch"
-          fi
-
-          if [ "$debug_mode" = "true" ]; then
-            pnpm run deploy
+          if pnpm install --no-frozen-lockfile >/dev/null 2>&1; then
+            echo DEPENDENCIES_OK
           else
-            if pnpm run deploy >/dev/null 2>&1; then
-              echo "Deploy succeeded"
-            else
-              code=$?
-              echo "Command failed with exit code $code"
-              exit "$code"
-            fi
+            echo DEPENDENCIES_FAILED
+            exit 1
           fi
-          echo "Deployed for tag ${{ github.ref_name }}"
+      - name: Validate config and Cloudflare access without deployment
+        working-directory: worker
+        shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          # ✅ 将 secret 映射到环境变量中
-          WRANGLER_TOML_CONTENT: ${{ secrets.BACKEND_TOML }}
+          BACKEND_TOML: ${{ secrets.BACKEND_TOML }}
+        run: |
+          set -euo pipefail
+          umask 077
+          diag="$(mktemp -d)"
+          trap 'rm -rf -- "$diag"; rm -f -- wrangler.toml' EXIT
+          if [ -z "$BACKEND_TOML" ]; then echo CONFIG_MISSING; exit 1; fi
+          printf '%s\n' "$BACKEND_TOML" > wrangler.toml
+          if python3 - 2>/dev/null <<'PY'
+          import json, os, re, tomllib
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          try:
+              with open('wrangler.toml', 'rb') as f:
+                  config = tomllib.load(f)
+          except (tomllib.TOMLDecodeError, UnicodeError):
+              print('CONFIG_TOML_INVALID')
+              raise SystemExit(1)
+          print('CONFIG_TOML_OK')
+          name = config.get('name')
+          dbs = config.get('d1_databases', [])
+          db = next((d.get('database_id') for d in dbs if isinstance(d, dict) and d.get('binding') == 'DB'), None) if isinstance(dbs, list) else None
+          account = os.environ['CLOUDFLARE_ACCOUNT_ID']
+          token = os.environ['CLOUDFLARE_API_TOKEN']
+          if not re.fullmatch(r'[0-9a-fA-F]{32}', account):
+              print('ACCOUNT_ID_FORMAT_INVALID')
+              raise SystemExit(1)
+          if not token:
+              print('TOKEN_MISSING')
+              raise SystemExit(1)
+          if config.get('account_id') and config.get('account_id') != account:
+              print('CONFIG_ACCOUNT_MISMATCH')
+          print('WORKER_NAME_CONFIGURED' if isinstance(name, str) and name else 'WORKER_NAME_MISSING')
+          print('D1_DB_BINDING_CONFIGURED' if isinstance(db, str) and db else 'D1_DB_BINDING_MISSING')
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = build_opener(NoRedirect())
+          def get(path):
+              request = Request('https://api.cloudflare.com/client/v4' + path, headers={'Authorization': 'Bearer ' + token}, method='GET')
+              try:
+                  with opener.open(request, timeout=12) as r:
+                      return r.status, json.load(r)
+              except HTTPError as e:
+                  return e.code, {}
+              except Exception:
+                  return None, {}
+          statuses = {200:'OK', 400:'INVALID_REQUEST', 401:'UNAUTHENTICATED', 403:'FORBIDDEN', 404:'NOT_FOUND', 429:'RATE_LIMITED', None:'NETWORK_OR_NON_JSON'}
+          token_codes = ['/accounts/' + account + '/tokens/verify', '/user/tokens/verify']
+          if not token.startswith('cfat_'):
+              token_codes.reverse()
+          active = False
+          for path in token_codes:
+              status, body = get(path)
+              result = body.get('result')
+              if status == 200 and body.get('success') is True and isinstance(result, dict) and result.get('status') == 'active':
+                  active = True
+                  break
+          print('TOKEN_ACTIVE' if active else 'TOKEN_NOT_VERIFIED')
+          prefix = '/accounts/' + account
+          if isinstance(name, str) and name:
+              code, data = get(prefix + '/workers/scripts/' + quote(name, safe='') + '/settings')
+              print('WORKER_READ_' + statuses.get(code, 'OTHER_HTTP_ERROR'))
+          if isinstance(db, str) and db:
+              code, data = get(prefix + '/d1/database/' + quote(db, safe=''))
+              print('D1_READ_' + statuses.get(code, 'OTHER_HTTP_ERROR'))
+          PY
+          then
+            echo CONFIG_ACCESS_CHECK_FINISHED
+          else
+            echo CONFIG_ACCESS_CHECK_FAILED
+          fi
+          unset BACKEND_TOML CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          if pnpm exec wrangler deploy --dry-run --minify --outdir "$diag/build" >"$diag/wrangler.log" 2>&1; then
+            echo WRANGLER_DRY_RUN_OK
+          else
+            if grep -Eiq 'TOML|Parsing.+configuration' "$diag/wrangler.log"; then echo WRANGLER_CONFIG_ERROR
+            elif grep -Eiq 'module.+not found|could not resolve|no matching export|entry.point' "$diag/wrangler.log"; then echo WRANGLER_BUILD_ERROR
+            elif grep -Eiq 'authentication|authorize|api token|login' "$diag/wrangler.log"; then echo WRANGLER_DRY_RUN_NEEDS_AUTH
+            else echo WRANGLER_DRY_RUN_OTHER_FAILURE; fi
+            exit 1
+          fi
